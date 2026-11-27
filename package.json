@@ -1,0 +1,17 @@
+{
+  "name": "pattern-notch-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "JavaScript + SVG pattern notch matching workbench with arc-ratio pairing and conflict rollback.",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/core.test.js test/web-dom.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}

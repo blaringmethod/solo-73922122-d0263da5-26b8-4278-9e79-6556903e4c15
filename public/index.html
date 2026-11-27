@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 12 L6 4 L10 9 L15 2' fill='none' stroke='%231769aa' stroke-width='2'/%3E%3C/svg%3E" />
+    <title>纸样剪口对位工作台</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>纸样剪口对位工作台</h1>
+        <p class="subtitle">两条折线均从起针端开始，单位 mm；按成对对位点划分弧段并做段内弧长比例对位。</p>
+      </div>
+      <div class="top-actions">
+        <button id="reset-sample" type="button" class="btn btn-secondary">恢复示例</button>
+      </div>
+    </header>
+
+    <div id="alert" class="alert" role="alert" aria-live="assertive" hidden></div>
+
+    <main class="layout">
+      <section class="card canvas-card" aria-labelledby="canvas-title">
+        <div class="card-header">
+          <h2 id="canvas-title">对位图</h2>
+          <div class="mode-control" role="group" aria-label="操作模式">
+            <label><input type="radio" name="mode" value="notch" checked /> 点剪口</label>
+            <label><input type="radio" name="mode" value="align" /> 拖对位点</label>
+          </div>
+        </div>
+        <p class="hint" id="canvas-hint">在 A 或 B 折线上点击，即可留下手工剪口，并按所在段比例生成对边剪口。圆形 P 点可拖动；带锁方块为锁定剪口转化的固定对位点。</p>
+        <div id="svg-wrap" class="svg-wrap">
+          <svg id="pattern-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="两条纸样折线及剪口对位图"></svg>
+        </div>
+        <div class="legend" aria-label="图例">
+          <span><i class="swatch line-a"></i>A 边</span>
+          <span><i class="swatch line-b"></i>B 边</span>
+          <span><i class="symbol manual"></i>手工剪口</span>
+          <span><i class="symbol proposed"></i>对边建议剪口</span>
+          <span><i class="symbol locked"></i>锁定剪口 / 固定对位点</span>
+        </div>
+      </section>
+
+      <aside class="side-column">
+        <section class="card" aria-labelledby="input-title">
+          <div class="card-header"><h2 id="input-title">1. 录入毫米折线</h2><button id="apply-polylines" type="button" class="btn btn-primary">应用折线</button></div>
+          <div class="poly-inputs">
+            <label>
+              A 边点（每行 x,y）
+              <textarea id="poly-a" rows="5" spellcheck="false"></textarea>
+            </label>
+            <label>
+              B 边点（每行 x,y）
+              <textarea id="poly-b" rows="5" spellcheck="false"></textarea>
+            </label>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="align-title">
+          <div class="card-header"><h2 id="align-title">2. 成对对位点</h2></div>
+          <div class="add-form">
+            <label>A 距起针端<input id="new-align-a" type="number" step="0.1" min="0" placeholder="mm" /></label>
+            <label>B 距起针端<input id="new-align-b" type="number" step="0.1" min="0" placeholder="mm" /></label>
+            <button id="add-align" type="button" class="btn btn-primary">新增成对位点</button>
+          </div>
+          <div class="table-scroll">
+            <table id="alignment-table">
+              <thead>
+                <tr><th>位点</th><th>A / mm</th><th>B / mm</th><th>状态</th><th>操作</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="notch-title">
+          <div class="card-header"><h2 id="notch-title">3. 剪口对与锁定</h2></div>
+          <div id="notch-list" class="notch-list"></div>
+        </section>
+
+        <section class="card" aria-labelledby="dimension-title">
+          <div class="card-header"><h2 id="dimension-title">尺寸表（沿起针端量取）</h2></div>
+          <div class="table-scroll">
+            <table id="dimension-table">
+              <thead>
+                <tr><th>剪口</th><th>边</th><th>沿线距离 / mm</th><th>状态</th></tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p class="hint">冲突时不会写入新状态；本尺寸表和上方图形均保持改动前结果。</p>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="footer">
+      <span>纯 SVG + JavaScript；计算均在浏览器本地完成。</span>
+    </footer>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

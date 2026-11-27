@@ -1,0 +1,10 @@
+services:
+  pattern-notch:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pattern-notch-workbench:latest
+    container_name: pattern-notch-workbench
+    ports:
+      - "${HOST_PORT:-8080}:80"
+    restart: unless-stopped
