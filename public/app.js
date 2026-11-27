@@ -1,27 +1,28 @@
 import {
-  addAlignment,
-  addNotchAtDistance,
-  clone,
+  addNotch,
+  applyPolylines,
+  compilePolyline,
+  createInvalidBandState,
   createSampleState,
-  deleteAlignment,
-  deleteNotchPair,
+  deleteNotch,
+  evaluateCut,
+  formatDepth,
   formatMm,
-  getAllNotchDistances,
-  getBoundaries,
-  compiledEdges,
   nearestDistance,
+  otherSide,
   parsePolylineText,
   pointAtDistance,
   polylineToText,
-  lockNotchPair,
-  updateAlignment,
-  validateDoc,
+  selectNotch,
+  setAllowance,
+  setEntryDistance,
+  setStitchSide,
+  updateNotch,
 } from './core.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let state = createSampleState();
 let mode = 'notch';
-let dragState = null;
 let alertTimer = null;
 
 const refs = {};
@@ -40,7 +41,7 @@ function showAlert(message, variant = 'error') {
     alertTimer = setTimeout(() => {
       alert.hidden = true;
       alert.textContent = '';
-    }, 3500);
+    }, 4000);
   }
 }
 
@@ -82,7 +83,6 @@ function clientToSvgMm(event) {
     return { x: transformed.x, y: transformed.y };
   }
 
-  // Fallback for lightweight test DOMs / unusual embeddings.
   const rect = svg.getBoundingClientRect();
   const viewBox = svg.viewBox?.baseVal;
   if (!viewBox || rect.width === 0 || rect.height === 0) return null;
@@ -98,457 +98,477 @@ function commit(nextState, successMessage) {
   if (successMessage) showAlert(successMessage, 'success');
 }
 
-function handleEdgeClick(side, event) {
-  if (mode !== 'notch') return;
-  const point = clientToSvgMm(event);
-  if (!point) {
-    showAlert('无法把点击位置换算成毫米坐标。');
+function handleOutcome(outcome, successMessage) {
+  if (!outcome.ok) {
+    if (outcome.state) state = outcome.state; // 留量非法等场景仍需刷新撤下的刀线
+    renderAll();
+    showAlert(outcome.error?.message || outcome.result?.message || '操作未生效。');
     return;
   }
-  const edges = compiledEdges(state);
-  const distance = nearestDistance(edges[side], point.x, point.y);
-  const result = addNotchAtDistance(state, side, distance);
-  if (!result.ok) {
-    showAlert(result.error.message);
-    return;
-  }
-  commit(result.state, `已在 ${side} 边 ${formatMm(distance)} mm 处点下剪口，对边距离已按弧段比例算出。`);
+  commit(outcome.state, successMessage);
 }
 
-function startAlignmentDrag(event, alignment, side) {
-  if (mode !== 'align') return;
-  event.preventDefault();
-  event.stopPropagation();
-
-  if (alignment.locked) {
-    showAlert(`${alignment.label} 已由锁定剪口固定，不能移动。`);
-    return;
-  }
-
-  dragState = { id: alignment.id, side: side.toLowerCase(), pointerId: event.pointerId };
-  refs.svg.classList.add('dragging');
-
-  const onMove = (moveEvent) => {
-    if (!dragState || dragState.id !== alignment.id) return;
-    const point = clientToSvgMm(moveEvent);
-    if (!point) return;
-    const edges = compiledEdges(state);
-    const distance = nearestDistance(edges[side], point.x, point.y);
-    dragState.distance = distance;
-
-    const handle = refs.svg.querySelector(`[data-drag-id="${alignment.id}"][data-drag-side="${side}"]`);
-    const located = pointAtDistance(edges[side], distance);
-    handle?.setAttribute('transform', `translate(${located.x} ${located.y})`);
-    handle?.classList.add('dragging');
+function edgePolys() {
+  return {
+    A: compilePolyline(state.polylines.A),
+    B: compilePolyline(state.polylines.B),
   };
+}
 
-  const onUp = () => {
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', onUp);
-    refs.svg.classList.remove('dragging');
-    if (!dragState || dragState.distance === undefined) {
-      renderSvg();
-      dragState = null;
-      return;
-    }
-    const distance = dragState.distance;
-    dragState = null;
-    const result = updateAlignment(state, alignment.id, { [side.toLowerCase()]: distance });
-    if (!result.ok) {
-      renderSvg();
-      showAlert(result.error.message);
-      return;
-    }
-    commit(result.state, `对位点 ${alignment.label} 的 ${side} 距离已调整为 ${formatMm(distance)} mm；手工剪口原位保留，未锁定对边已重算。`);
-  };
+// ---------------------------------------------------------------------------
+// SVG 渲染
+// ---------------------------------------------------------------------------
 
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onUp);
+function polylinePath(points) {
+  return points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(3)} ${p.y.toFixed(3)}`).join(' ');
 }
 
 function renderSvg() {
   const svg = refs.svg;
   svg.replaceChildren();
   svg.classList.toggle('mode-notch', mode === 'notch');
-  svg.classList.toggle('mode-align', mode === 'align');
+  svg.classList.toggle('mode-entry', mode === 'entry');
 
-  const edges = compiledEdges(state);
-  const boundaries = getBoundaries(state, edges);
+  const polys = edgePolys();
+  const stitchSide = state.stitchSide;
+  const cutSide = otherSide(stitchSide);
+  const stitchPoly = polys[stitchSide];
+  const cutPoly = polys[cutSide];
+  const result = state.cut?.result;
+  const bandInvalid = result && !result.ok && result.code === 'BAND_INVALID';
+
   const allPoints = [...state.polylines.A, ...state.polylines.B];
   const minX = Math.min(...allPoints.map((p) => p.x));
   const maxX = Math.max(...allPoints.map((p) => p.x));
   const minY = Math.min(...allPoints.map((p) => p.y));
   const maxY = Math.max(...allPoints.map((p) => p.y));
-  const padX = Math.max(14, (maxX - minX) * 0.08);
-  const padY = Math.max(16, (maxY - minY) * 0.16);
+  const padX = Math.max(16, (maxX - minX) * 0.08);
+  const padY = Math.max(18, (maxY - minY) * 0.22);
   svg.setAttribute(
     'viewBox',
     `${minX - padX} ${minY - padY} ${maxX - minX + padX * 2} ${maxY - minY + padY * 2}`,
   );
   svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
 
-  // Pair connector lines.
+  // 缝份带（缝线正向 + 裁边反向闭合）。
+  const bandPoints = [...stitchPoly.points, ...[...cutPoly.points].reverse()];
+  const bandGroup = svgElement('g', { class: 'band-layer' }, svg);
+  svgElement('path', {
+    class: `band-polygon ${bandInvalid ? 'invalid' : 'valid'}`,
+    d: polylinePath(bandPoints) + ' Z',
+  }, bandGroup);
+
+  // 起针端/尾端对应连接边。
   const connectorLayer = svgElement('g', { class: 'connectors' }, svg);
-  for (const alignment of state.alignments) {
-    const pa = pointAtDistance(edges.A, alignment.a);
-    const pb = pointAtDistance(edges.B, alignment.b);
-    svgElement('line', {
-      class: 'pair-connector',
-      x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y,
-      'data-alignment-connector': alignment.id,
-    }, connectorLayer);
+  const s0 = stitchPoly.points[0];
+  const sN = stitchPoly.points[stitchPoly.points.length - 1];
+  const c0 = cutPoly.points[0];
+  const cN = cutPoly.points[cutPoly.points.length - 1];
+  for (const [pa, pb] of [[s0, c0], [sN, cN]]) {
+    svgElement('line', { class: 'end-connector', x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y }, connectorLayer);
   }
 
-  for (const located of getAllNotchDistances(state)) {
-    const pa = pointAtDistance(edges.A, located.distances.a);
-    const pb = pointAtDistance(edges.B, located.distances.b);
-    svgElement('line', {
-      class: 'notch-connector',
-      x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y,
-      'data-notch-connector': located.notch.id,
-    }, connectorLayer);
+  // 留量边界：缝线两侧偏移 allowance 的虚线（逐段绘制）。
+  const allowance = Number(state.cut?.allowance);
+  if (Number.isFinite(allowance) && allowance > 0) {
+    const clearanceLayer = svgElement('g', { class: 'clearance-layer' }, svg);
+    for (let i = 0; i < stitchPoly.points.length - 1; i += 1) {
+      const a = stitchPoly.points[i];
+      const b = stitchPoly.points[i + 1];
+      const len = Math.hypot(b.x - a.x, b.y - a.y);
+      const ex = (b.x - a.x) / len;
+      const ey = (b.y - a.y) / len;
+      for (const n of [{ x: -ey, y: ex }, { x: ey, y: -ex }]) {
+        svgElement('line', {
+          class: 'clearance-line',
+          x1: a.x + n.x * allowance,
+          y1: a.y + n.y * allowance,
+          x2: b.x + n.x * allowance,
+          y2: b.y + n.y * allowance,
+        }, clearanceLayer);
+      }
+    }
   }
 
-  // Edges and vertices.
+  // 两条折线。
   for (const side of ['A', 'B']) {
-    const poly = edges[side];
+    const poly = polys[side];
+    const isStitch = side === stitchSide;
     const group = svgElement('g', { class: `edge-${side.toLowerCase()}` }, svg);
-    const d = poly.points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p.x.toFixed(3)} ${p.y.toFixed(3)}`).join(' ');
-    svgElement('path', { class: 'edge-line', d }, group);
+    const d = polylinePath(poly.points);
+    svgElement('path', { class: `edge-line ${isStitch ? 'stitch' : 'cut'}` }, group).setAttribute('d', d);
+
     const hit = svgElement('path', {
       class: 'edge-hit',
       d,
       'data-side': side,
-      'aria-label': `${side} 边点击添加剪口`,
+      'data-role': isStitch ? 'stitch' : 'cut',
+      'aria-label': isStitch ? '缝线' : '裁边',
     }, group);
     hit.addEventListener('click', (event) => handleEdgeClick(side, event));
 
     poly.points.forEach((p, index) => {
-      svgElement('circle', { class: 'vertex', cx: p.x, cy: p.y, r: 1.15, 'data-vertex-index': index }, group);
+      svgElement('circle', { class: 'vertex', cx: p.x, cy: p.y, r: 1.1, 'data-vertex-index': index }, group);
     });
 
     const start = poly.points[0];
-    svgElement('circle', { class: 'start-marker', cx: start.x, cy: start.y, r: 2.1 }, group);
     svgElement('text', {
-      class: `edge-label edge-label-${side.toLowerCase()}`, x: start.x + 3, y: start.y - 4,
-      text: `${side} 起针`,
+      class: `edge-label edge-label-${side.toLowerCase()}`,
+      x: start.x + 2, y: start.y - 3.5, text: `${side} 起针`,
     }, group);
     const end = poly.points[poly.points.length - 1];
     svgElement('text', {
-      class: `edge-label edge-label-${side.toLowerCase()}`, x: end.x + 3, y: end.y + 4,
-      text: `${side} 尾端`,
+      class: `edge-label edge-label-${side.toLowerCase()}`,
+      x: end.x + 2, y: end.y + 5.5, text: `${side} 尾端`,
     }, group);
   }
 
-  // Start/end fixed markers.
-  for (const boundary of [boundaries[0], boundaries[boundaries.length - 1]]) {
-    for (const side of ['A', 'B']) {
-      const p = pointAtDistance(edges[side], boundary[side.toLowerCase()]);
-      const g = svgElement('g', {
-        class: `alignment-handle fixed ${boundary.id}`,
-        transform: `translate(${p.x} ${p.y})`,
-        'data-fixed-id': boundary.id,
-        'data-drag-side': side,
-      }, svg);
-      svgElement('circle', { r: 2.5 }, g);
-      svgElement('text', { y: 0.1, text: boundary.id === 'start' ? '起' : '尾' }, g);
-      const title = svgElement('title', {}, g);
-      title.textContent = `${boundary.label}（固定）`;
-    }
+  // 缝线上的已有剪口（V 形标记）。
+  const notchLayer = svgElement('g', { class: 'notch-layer' }, svg);
+  for (const notch of state.notches) {
+    const p = pointAtDistance(stitchPoly, notch.distance);
+    const selected = state.cut?.notchId === notch.id;
+    const g = svgElement('g', {
+      class: `notch-mark ${selected ? 'selected' : ''}`,
+      transform: `translate(${p.x} ${p.y}) rotate(${(p.angle * 180) / Math.PI + 90})`,
+      'data-notch-id': notch.id,
+      tabindex: '0',
+      role: 'button',
+      'aria-label': `剪口 ${notch.label}，距起针端 ${formatMm(notch.distance)} 毫米${selected ? '，当前选中' : ''}`,
+    }, notchLayer);
+    svgElement('path', { class: 'v-tick', d: 'M -3.2 -3.6 L 0 0 L 3.2 -3.6' }, g);
+    const label = svgElement('text', { class: 'notch-label', x: 4.6, y: -1.4 }, g);
+    label.textContent = notch.label;
+    label.setAttribute('transform', `rotate(${-((p.angle * 180) / Math.PI + 90)} 4.6 -1.4)`);
+    const title = svgElement('title', {}, g);
+    title.textContent = `剪口 ${notch.label} · 距起针端 ${formatMm(notch.distance)} mm`;
+    g.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const outcome = selectNotch(state, notch.id);
+      handleOutcome(outcome, `已选中剪口 ${notch.label}，刀线按当前入剪点重算。`);
+    });
   }
 
-  // Interior alignment handles.
-  for (const alignment of state.alignments) {
-    for (const side of ['A', 'B']) {
-      const distance = side === 'A' ? alignment.a : alignment.b;
-      const p = pointAtDistance(edges[side], distance);
-      const g = svgElement('g', {
-        class: `alignment-handle ${alignment.locked ? 'locked' : ''}`,
-        transform: `translate(${p.x} ${p.y})`,
-        'data-alignment-id': alignment.id,
-        'data-drag-id': alignment.id,
-        'data-drag-side': side,
-        tabindex: alignment.locked ? '-1' : '0',
-        role: 'button',
-        'aria-label': `${alignment.label} ${side} 距离 ${formatMm(distance)} 毫米${alignment.locked ? '，已锁定' : '，可拖动'}`,
-      }, svg);
+  // 刀线相关（失败时不画刀线）。
+  const cutLayer = svgElement('g', { class: 'cut-layer' }, svg);
+  if (result?.ok) {
+    const { entryPoint, endPoint, notchPoint, direction } = result;
 
-      if (alignment.locked) {
-        svgElement('rect', { x: -3.2, y: -3.2, width: 6.4, height: 6.4, rx: 1.1 }, g);
-        svgElement('text', { y: 0.15, text: '固' }, g);
-        g.addEventListener('pointerdown', (event) => startAlignmentDrag(event, alignment, side));
-      } else {
-        svgElement('circle', { r: 3.45 }, g);
-        const label = alignment.label?.replace(/^P/, '') || alignment.id;
-        svgElement('text', { y: 0.1, text: label }, g);
-        g.addEventListener('pointerdown', (event) => startAlignmentDrag(event, alignment, side));
-      }
-      const title = svgElement('title', {}, g);
-      title.textContent = `${alignment.label} · ${side}=${formatMm(distance)} mm${alignment.locked ? ' · 锁定不可移动' : ''}`;
-    }
-  }
+    // 下剪方向参考线（入剪点 → 剪口，细虚线）。
+    svgElement('line', {
+      class: 'aim-line',
+      x1: entryPoint.x, y1: entryPoint.y, x2: notchPoint.x, y2: notchPoint.y,
+    }, cutLayer);
 
-  // Notch marks.
-  for (const { notch, distances } of getAllNotchDistances(state)) {
-    for (const side of ['A', 'B']) {
-      const distance = side === 'A' ? distances.a : distances.b;
-      const p = pointAtDistance(edges[side], distance);
-      const isManual = notch.manualSide === side;
-      let markClass = notch.status === 'locked' ? 'locked' : isManual ? 'manual' : 'proposed';
-      const g = svgElement('g', {
-        class: `notch-mark ${markClass}`,
-        transform: `translate(${p.x} ${p.y}) rotate(${(p.angle * 180) / Math.PI + 90})`,
-        'data-notch-id': notch.id,
-        'data-notch-side': side,
-      }, svg);
-      svgElement('line', { class: 'tick', x1: 0, y1: -3.2, x2: 0, y2: 3.2 }, g);
-      // Counter-rotate label/circle? Circle unaffected; text would rotate. Put text in unrotated overlay group instead.
-      const labelNumber = notch.label?.replace(/^N/, '') || notch.id;
-      svgElement('circle', { cx: 4.2, cy: 0, r: 2.55 }, g);
-      const text = svgElement('text', { x: 4.2, y: 0.1 }, g);
-      text.textContent = labelNumber;
-      text.setAttribute('transform', `rotate(${-((p.angle * 180) / Math.PI + 90)} 4.2 0)`);
-      const title = svgElement('title', {}, g);
-      title.textContent = `${notch.label} · ${side} · ${formatMm(distance)} mm · ${notch.status === 'locked' ? '已锁定' : isManual ? '手工点下' : '按比例重算'}`;
+    // 最大合规刀线。
+    svgElement('line', {
+      class: 'knife-line',
+      x1: entryPoint.x, y1: entryPoint.y, x2: endPoint.x, y2: endPoint.y,
+      'data-knife-line': 'true',
+    }, cutLayer);
 
-      if (notch.status === 'proposed' && !isManual) {
-        const hit = svgElement('circle', {
-          class: 'lock-hit',
-          cx: 4.2, cy: 0, r: 5.2, fill: 'transparent',
-          'data-lock-notch': notch.id,
-        }, g);
-        hit.addEventListener('click', (event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          const result = lockNotchPair(state, notch.id);
-          if (!result.ok) {
-            showAlert(result.error.message);
-            return;
-          }
-          commit(result.state, `${notch.label} 对边剪口已剪下并锁定；两点已成为不可移动对位点。`);
-        });
-      }
-    }
+    // 终点。
+    const endGroup = svgElement('g', {
+      class: 'knife-endpoint',
+      transform: `translate(${endPoint.x} ${endPoint.y})`,
+      'data-knife-endpoint': 'true',
+    }, cutLayer);
+    svgElement('circle', { r: 2.4 }, endGroup);
+    svgElement('text', { class: 'endpoint-label', x: 3.4, y: 1.6, text: '终' }, endGroup);
+
+    // 入剪点。
+    const entryGroup = svgElement('g', {
+      class: 'entry-marker',
+      transform: `translate(${entryPoint.x} ${entryPoint.y})`,
+      'data-entry-marker': 'true',
+    }, cutLayer);
+    svgElement('rect', { x: -2.3, y: -2.3, width: 4.6, height: 4.6, rx: 0.8, transform: 'rotate(45)' }, entryGroup);
+    svgElement('text', { class: 'entry-label', x: -7.5, y: 4.2, text: '入' }, entryGroup);
+
+    // 深度标注。
+    const midX = (entryPoint.x + endPoint.x) / 2;
+    const midY = (entryPoint.y + endPoint.y) / 2;
+    const nx = -direction.y;
+    const ny = direction.x;
+    svgElement('text', {
+      class: 'depth-label',
+      x: midX + nx * 5.5,
+      y: midY + ny * 5.5 + 1.6,
+      text: `剪深 ${formatDepth(result.depth)} mm`,
+      'data-depth-label': 'true',
+    }, cutLayer);
+  } else if (Number.isFinite(state.cut?.entryDistance)) {
+    // 无合规刀线时仍标出入剪点，方便定位问题。
+    const cutSidePoly = polys[cutSide];
+    const ep = pointAtDistance(cutSidePoly, state.cut.entryDistance);
+    const entryGroup = svgElement('g', {
+      class: 'entry-marker stale',
+      transform: `translate(${ep.x} ${ep.y})`,
+      'data-entry-marker': 'true',
+    }, cutLayer);
+    svgElement('rect', { x: -2.3, y: -2.3, width: 4.6, height: 4.6, rx: 0.8, transform: 'rotate(45)' }, entryGroup);
+    svgElement('text', { class: 'entry-label', x: -7.5, y: 4.2, text: '入' }, entryGroup);
   }
 }
 
-function renderAlignmentTable() {
-  const tbody = refs.alignmentTable.querySelector('tbody');
-  tbody.replaceChildren();
-  const edges = compiledEdges(state);
-  const rows = [
-    { id: 'start', label: '起针端', a: 0, b: 0, fixed: true, locked: true },
-    ...state.alignments,
-    { id: 'end', label: '尾端', a: edges.A.total, b: edges.B.total, fixed: true, locked: true },
-  ];
-
-  for (const row of rows) {
-    const tr = document.createElement('tr');
-    tr.dataset.alignmentRow = row.id;
-
-    const nameTd = document.createElement('td');
-    nameTd.innerHTML = `<strong>${row.label || row.id}</strong>`;
-    if (row.kind === 'locked-notch') {
-      const small = document.createElement('div');
-      small.className = 'hint';
-      small.style.margin = '2px 0 0';
-      small.textContent = '锁定剪口生成';
-      nameTd.appendChild(small);
-    }
-    tr.appendChild(nameTd);
-
-    for (const side of ['a', 'b']) {
-      const td = document.createElement('td');
-      const input = document.createElement('input');
-      input.type = 'number';
-      input.step = '0.1';
-      input.min = '0';
-      input.value = formatMm(row[side]);
-      input.dataset.alignmentId = row.id;
-      input.dataset.side = side;
-      input.setAttribute('aria-label', `${row.label || row.id} ${side.toUpperCase()} 距离`);
-      if (row.fixed || row.locked) input.disabled = true;
-      td.appendChild(input);
-      tr.appendChild(td);
-    }
-
-    const statusTd = document.createElement('td');
-    if (row.fixed) {
-      statusTd.innerHTML = '<span class="badge fixed">首尾固定</span>';
-    } else if (row.locked) {
-      statusTd.innerHTML = '<span class="badge locked">锁定不可移动</span>';
-    } else {
-      statusTd.innerHTML = '<span class="badge adjustable">可调</span>';
-    }
-    tr.appendChild(statusTd);
-
-    const actionTd = document.createElement('td');
-    actionTd.className = 'row-actions';
-    if (!row.fixed && !row.locked) {
-      const del = document.createElement('button');
-      del.type = 'button';
-      del.className = 'btn btn-small btn-danger-ghost';
-      del.dataset.deleteAlignment = row.id;
-      del.textContent = '删除';
-      actionTd.appendChild(del);
-    } else if (row.locked && !row.fixed) {
-      actionTd.innerHTML = '<span class="hint" style="margin:0">由剪口锁定</span>';
-    } else {
-      actionTd.textContent = '—';
-    }
-    tr.appendChild(actionTd);
-    tbody.appendChild(tr);
+function handleEdgeClick(side, event) {
+  const point = clientToSvgMm(event);
+  if (!point) {
+    showAlert('无法把点击位置换算成毫米坐标。');
+    return;
   }
-}
+  const polys = edgePolys();
+  const stitchSide = state.stitchSide;
+  const cutSide = otherSide(stitchSide);
 
-function renderNotchList() {
-  const container = refs.notchList;
-  container.replaceChildren();
-  const located = getAllNotchDistances(state);
-  if (!located.length) {
-    const empty = document.createElement('div');
-    empty.className = 'notch-empty';
-    empty.textContent = '还没有剪口。保持“点剪口”模式，在上方图形的 A 或 B 折线上点击。';
-    container.appendChild(empty);
+  if (mode === 'entry') {
+    if (side !== cutSide) {
+      showAlert('入剪点只能点在裁边上（当前裁边为 ${cut} 边）。'.replace('${cut}', cutSide));
+      return;
+    }
+    const distance = nearestDistance(polys[cutSide], point.x, point.y);
+    const outcome = setEntryDistance(state, distance);
+    handleOutcome(outcome, `已在裁边 ${formatMm(distance)} mm 处选取入剪点，刀线已重算。`);
     return;
   }
 
-  for (const { notch, distances } of located) {
-    const card = document.createElement('article');
-    card.className = `notch-card ${notch.status === 'locked' ? 'locked' : ''}`;
-    card.dataset.notchCard = notch.id;
-
-    const title = document.createElement('div');
-    title.className = 'notch-title-row';
-    title.innerHTML = `
-      <strong>${notch.label}</strong>
-      <span class="badge ${notch.status === 'locked' ? 'locked' : 'proposed'}">
-        ${notch.status === 'locked' ? '已两边剪好并锁定' : '等待剪下对边'}
-      </span>`;
-    card.appendChild(title);
-
-    const grid = document.createElement('div');
-    grid.className = 'notch-distances';
-    for (const side of ['A', 'B']) {
-      const pill = document.createElement('div');
-      pill.className = `distance-pill ${side.toLowerCase()}`;
-      const value = side === 'A' ? distances.a : distances.b;
-      const role = notch.status === 'locked'
-        ? '锁定原值'
-        : notch.manualSide === side
-          ? '手工点下，不随对位点移动'
-          : '按弧段比例重算';
-      pill.innerHTML = `<strong>${side}</strong>：${formatMm(value)} mm<br><span class="hint" style="margin:0">${role}</span>`;
-      grid.appendChild(pill);
-    }
-    card.appendChild(grid);
-
-    const actions = document.createElement('div');
-    actions.className = 'row-actions';
-    if (notch.status === 'proposed') {
-      const lock = document.createElement('button');
-      lock.type = 'button';
-      lock.className = 'btn btn-small btn-lock';
-      lock.dataset.lockNotch = notch.id;
-      lock.textContent = '剪下对边并锁定';
-      actions.appendChild(lock);
-    }
-    const del = document.createElement('button');
-    del.type = 'button';
-    del.className = 'btn btn-small btn-danger-ghost';
-    del.dataset.deleteNotch = notch.id;
-    del.textContent = '删除剪口对';
-    actions.appendChild(del);
-    card.appendChild(actions);
-    container.appendChild(card);
+  // 选剪口模式：只在缝线附近选择已有剪口。
+  if (side !== stitchSide) {
+    showAlert('请先切换到“入剪点”模式再点裁边；当前模式用于选择缝线上的已有剪口。');
+    return;
   }
+  const distance = nearestDistance(polys[stitchSide], point.x, point.y);
+  let nearest = null;
+  let gap = Infinity;
+  for (const notch of state.notches) {
+    const d = Math.abs(notch.distance - distance);
+    if (d < gap) {
+      gap = d;
+      nearest = notch;
+    }
+  }
+  if (!nearest || gap > 6) {
+    showAlert('点击位置附近没有已有剪口；可先在下方表格新增剪口，或直接点击 V 形剪口标记。');
+    return;
+  }
+  const outcome = selectNotch(state, nearest.id);
+  handleOutcome(outcome, `已选中剪口 ${nearest.label}，刀线按当前入剪点重算。`);
 }
 
-function renderDimensionTable() {
-  const tbody = refs.dimensionTable.querySelector('tbody');
+// ---------------------------------------------------------------------------
+// 表格与结果面板
+// ---------------------------------------------------------------------------
+
+function renderNotchTable() {
+  const tbody = refs.notchTable.querySelector('tbody');
   tbody.replaceChildren();
-  const located = getAllNotchDistances(state);
+  const stitchPoly = edgePolys()[state.stitchSide];
 
-  for (const { notch, distances } of located) {
-    for (const side of ['A', 'B']) {
-      const tr = document.createElement('tr');
-      tr.dataset.dimensionRow = `${notch.id}-${side}`;
-      const value = side === 'A' ? distances.a : distances.b;
-      const isManual = notch.manualSide === side;
+  for (const notch of state.notches) {
+    const tr = document.createElement('tr');
+    tr.dataset.notchRow = notch.id;
 
-      const nameTd = document.createElement('td');
-      nameTd.textContent = `${notch.label}-${side}`;
-      nameTd.dataset.cell = 'name';
-      tr.appendChild(nameTd);
+    const nameTd = document.createElement('td');
+    nameTd.innerHTML = `<strong>${notch.label}</strong>`;
+    tr.appendChild(nameTd);
 
-      const sideTd = document.createElement('td');
-      sideTd.innerHTML = `<span class="badge ${side === 'A' ? 'adjustable' : 'manual'}">${side}</span>`;
-      tr.appendChild(sideTd);
+    const distTd = document.createElement('td');
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.step = '0.1';
+    input.min = '0';
+    input.max = String(stitchPoly.total);
+    input.value = formatMm(notch.distance);
+    input.dataset.notchId = notch.id;
+    input.setAttribute('aria-label', `${notch.label} 距缝线起针端距离`);
+    distTd.appendChild(input);
+    tr.appendChild(distTd);
 
-      const distTd = document.createElement('td');
-      distTd.className = 'distance-value';
-      distTd.dataset.distance = value.toFixed(6);
-      distTd.textContent = formatMm(value);
-      tr.appendChild(distTd);
-
-      const statusTd = document.createElement('td');
-      if (notch.status === 'locked') {
-        statusTd.innerHTML = '<span class="badge locked">已锁定 / 固定对位点</span>';
-      } else if (isManual) {
-        statusTd.innerHTML = '<span class="badge manual">手工位置不变</span>';
-      } else {
-        statusTd.innerHTML = '<span class="badge proposed">对边比例建议</span>';
-      }
-      tr.appendChild(statusTd);
-      tbody.appendChild(tr);
+    const currentTd = document.createElement('td');
+    if (state.cut?.notchId === notch.id) {
+      currentTd.innerHTML = '<span class="badge adjustable">当前剪口</span>';
+    } else {
+      currentTd.innerHTML = '<span class="hint" style="margin:0">—</span>';
     }
+    tr.appendChild(currentTd);
+
+    const actionTd = document.createElement('td');
+    actionTd.className = 'row-actions';
+    const selectBtn = document.createElement('button');
+    selectBtn.type = 'button';
+    selectBtn.className = 'btn btn-small btn-primary';
+    selectBtn.dataset.selectNotch = notch.id;
+    selectBtn.textContent = '选用';
+    actionTd.appendChild(selectBtn);
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn btn-small btn-danger-ghost';
+    delBtn.dataset.deleteNotch = notch.id;
+    delBtn.textContent = '删除';
+    actionTd.appendChild(delBtn);
+    tr.appendChild(actionTd);
+
+    tbody.appendChild(tr);
   }
 
-  if (!located.length) {
+  if (!state.notches.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
     td.colSpan = 4;
     td.className = 'notch-empty';
-    td.textContent = '暂无剪口尺寸';
+    td.textContent = '还没有剪口；在下方新增一个距缝线起针端的弧长位置。';
     tr.appendChild(td);
     tbody.appendChild(tr);
   }
 }
 
+function renderCutControls() {
+  const select = refs.cutNotchSelect;
+  select.replaceChildren();
+  for (const notch of state.notches) {
+    const option = document.createElement('option');
+    option.value = notch.id;
+    option.textContent = `${notch.label}（距起针端 ${formatMm(notch.distance)} mm）`;
+    if (state.cut?.notchId === notch.id) option.selected = true;
+    select.appendChild(option);
+  }
+  if (!state.notches.length) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = '（无可用剪口）';
+    select.appendChild(option);
+  }
+
+  const cutSide = otherSide(state.stitchSide);
+  refs.entryDistance.value = Number.isFinite(state.cut?.entryDistance)
+    ? formatMm(state.cut.entryDistance)
+    : '';
+  refs.entryDistance.setAttribute('aria-label', `入剪点在 ${cutSide} 裁边上的弧长`);
+  refs.allowance.value = state.cut?.allowance ?? '';
+}
+
+function renderCutResult() {
+  const box = refs.cutResult;
+  box.replaceChildren();
+  const result = state.cut?.result;
+
+  if (!result) {
+    box.className = 'cut-result empty';
+    box.textContent = '尚未计算：请选择剪口并在裁边上指定入剪点。';
+    return;
+  }
+
+  if (!result.ok) {
+    box.className = 'cut-result invalid';
+    const title = document.createElement('div');
+    title.className = 'cut-result-title';
+    title.textContent = '刀线已撤下';
+    box.appendChild(title);
+    const reason = document.createElement('div');
+    reason.className = 'cut-result-reason';
+    reason.textContent = result.message;
+    reason.dataset.failureReason = result.code;
+    box.appendChild(reason);
+    return;
+  }
+
+  box.className = 'cut-result valid';
+  const title = document.createElement('div');
+  title.className = 'cut-result-title';
+  title.innerHTML = `最大可剪深度 <strong data-depth-value="${result.depth.toFixed(4)}">${formatDepth(result.depth)} mm</strong>`;
+  box.appendChild(title);
+
+  const limitText = result.limit === 'allowance'
+    ? `受最小留量 ${formatMm(result.allowance)} mm 限制（刀线即将进入缝线留量区）`
+    : '受缝份带边界限制（刀线即将穿出裁边围成的缝份带）';
+  const rows = [
+    ['限制因素', limitText],
+    ['连续上界（取整前）', `${formatDepth(result.rawDepth)} mm`],
+    ['实测刀线—缝线最短距离', `${formatMm(result.minStitchDistance)} mm（要求 ≥ ${formatMm(result.allowance)} mm）`],
+    ['入剪点（裁边弧长）', `${formatMm(result.entryDistance)} mm`],
+    ['终点坐标', `(${formatMm(result.endPoint.x)}, ${formatMm(result.endPoint.y)}) mm`],
+  ];
+  const dl = document.createElement('dl');
+  dl.className = 'cut-facts';
+  for (const [key, value] of rows) {
+    const dt = document.createElement('dt');
+    dt.textContent = key;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    dl.appendChild(dt);
+    dl.appendChild(dd);
+  }
+  box.appendChild(dl);
+}
+
 function renderAll() {
   renderSvg();
-  renderAlignmentTable();
-  renderNotchList();
-  renderDimensionTable();
+  renderNotchTable();
+  renderCutControls();
+  renderCutResult();
 }
+
+// ---------------------------------------------------------------------------
+// 事件与初始化
+// ---------------------------------------------------------------------------
 
 function initialize() {
   refs.alert = $('#alert');
   refs.svg = $('#pattern-svg');
   refs.polyA = $('#poly-a');
   refs.polyB = $('#poly-b');
-  refs.alignmentTable = $('#alignment-table');
-  refs.notchList = $('#notch-list');
-  refs.dimensionTable = $('#dimension-table');
+  refs.notchTable = $('#notch-table');
+  refs.cutNotchSelect = $('#cut-notch-select');
+  refs.entryDistance = $('#entry-distance');
+  refs.allowance = $('#allowance');
+  refs.cutResult = $('#cut-result');
 
   syncPolylineInputs();
+  state = evaluateAttachedSample();
+  renderAll();
 
   document.querySelectorAll('input[name="mode"]').forEach((radio) => {
     radio.addEventListener('change', (event) => {
       mode = event.target.value;
       renderSvg();
-      showAlert(mode === 'align' ? '已切换到拖动对位点模式；圆形可调位点可拖动，带锁位点不可移动。' : '已切换到点剪口模式。', 'success');
+      showAlert(mode === 'entry' ? '入剪点模式：点击裁边即以该点为入剪点，用原入剪点规则重算刀线。' : '选剪口模式：点击缝线上的 V 形标记选择当前剪口。', 'success');
+    });
+  });
+
+  document.querySelectorAll('input[name="stitch-side"]').forEach((radio) => {
+    radio.addEventListener('change', (event) => {
+      const outcome = setStitchSide(state, event.target.value);
+      if (!outcome.ok) {
+        showAlert(outcome.error.message);
+        return;
+      }
+      commit(outcome.state, `已改用 ${event.target.value} 边作缝线；裁边已更换，请重新选择入剪点。`);
     });
   });
 
   $('#reset-sample').addEventListener('click', () => {
-    state = createSampleState();
+    state = evaluateAttachedSample(createSampleState());
     mode = 'notch';
     const notchRadio = document.querySelector('input[name="mode"][value="notch"]');
     if (notchRadio) notchRadio.checked = true;
+    const sideRadio = document.querySelector('input[name="stitch-side"][value="A"]');
+    if (sideRadio) sideRadio.checked = true;
     syncPolylineInputs();
     renderAll();
     clearAlert();
+  });
+
+  $('#load-invalid-sample').addEventListener('click', () => {
+    state = createInvalidBandState();
+    mode = 'notch';
+    const notchRadio = document.querySelector('input[name="mode"][value="notch"]');
+    if (notchRadio) notchRadio.checked = true;
+    const sideRadio = document.querySelector('input[name="stitch-side"][value="A"]');
+    if (sideRadio) sideRadio.checked = true;
+    syncPolylineInputs();
+    renderAll();
+    showAlert('已载入自交缝份带示例：旧刀线撤下，原因显示在剪深面板中。');
   });
 
   $('#apply-polylines').addEventListener('click', () => {
@@ -558,84 +578,76 @@ function initialize() {
       showAlert([parsedA.error, parsedB.error].filter(Boolean).join(' '));
       return;
     }
-    const candidate = clone(state);
-    candidate.polylines.A = parsedA.points;
-    candidate.polylines.B = parsedB.points;
-    const validation = validateDoc(candidate);
-    if (!validation.ok) {
-      showAlert(validation.error.message);
-      return;
-    }
-    state = candidate;
-    syncPolylineInputs();
-    renderAll();
-    showAlert('两条毫米折线已应用，剪口与尺寸按新折线弧长重算。', 'success');
+    const outcome = applyPolylines(state, parsedA.points, parsedB.points);
+    handleOutcome(outcome, '折线已应用；剪口位置与入剪点按原弧长重新投影，刀线已重算。');
   });
 
-  $('#add-align').addEventListener('click', () => {
-    const aInput = $('#new-align-a');
-    const bInput = $('#new-align-b');
-    const result = addAlignment(state, aInput.value, bInput.value);
-    if (!result.ok) {
-      showAlert(result.error.message);
-      return;
-    }
-    aInput.value = '';
-    bInput.value = '';
-    commit(result.state, '已成对新增对位点并完成交叉/重合检查。');
-  });
-
-  refs.alignmentTable.addEventListener('change', (event) => {
-    const input = event.target.closest?.('input[data-alignment-id]');
-    if (!input) return;
-    input.removeAttribute('aria-invalid');
-    const { alignmentId, side } = input.dataset;
-    const result = updateAlignment(state, alignmentId, { [side]: input.value });
-    if (!result.ok) {
+  $('#add-notch').addEventListener('click', () => {
+    const input = $('#new-notch-distance');
+    const outcome = addNotch(state, input.value);
+    if (!outcome.ok) {
       input.setAttribute('aria-invalid', 'true');
-      showAlert(result.error.message);
+      showAlert(outcome.error.message);
       return;
     }
-    commit(result.state, `对位点 ${alignmentId} 的 ${side.toUpperCase()} 距离已更新；手工剪口原位保留，未锁定对边已重算。`);
+    input.removeAttribute('aria-invalid');
+    input.value = '';
+    commit(outcome.state, '已新增剪口；可选用该剪口并在裁边上指定入剪点。');
   });
 
-  refs.alignmentTable.addEventListener('click', (event) => {
-    const button = event.target.closest?.('[data-delete-alignment]');
-    if (!button) return;
-    const result = deleteAlignment(state, button.dataset.deleteAlignment);
-    if (!result.ok) {
-      showAlert(result.error.message);
+  refs.notchTable.addEventListener('change', (event) => {
+    const input = event.target.closest?.('input[data-notch-id]');
+    if (!input) return;
+    const outcome = updateNotch(state, input.dataset.notchId, input.value);
+    if (!outcome.ok) {
+      input.setAttribute('aria-invalid', 'true');
+      showAlert(outcome.error.message);
       return;
     }
-    commit(result.state, '可调对位点已删除。');
+    input.removeAttribute('aria-invalid');
+    commit(outcome.state, `剪口 ${input.dataset.notchId} 位置已更新，刀线用原入剪点重算。`);
   });
 
-  refs.notchList.addEventListener('click', (event) => {
-    const lockButton = event.target.closest?.('[data-lock-notch]');
-    if (lockButton) {
-      const result = lockNotchPair(state, lockButton.dataset.lockNotch);
-      if (!result.ok) {
-        showAlert(result.error.message);
-        return;
-      }
-      commit(result.state, '剪口对已锁定，原 A/B 位置已成为不可移动对位点。');
+  refs.notchTable.addEventListener('click', (event) => {
+    const selectBtn = event.target.closest?.('[data-select-notch]');
+    if (selectBtn) {
+      const outcome = selectNotch(state, selectBtn.dataset.selectNotch);
+      handleOutcome(outcome, `已选用剪口 ${selectBtn.dataset.selectNotch}。`);
       return;
     }
-    const deleteButton = event.target.closest?.('[data-delete-notch]');
-    if (deleteButton) {
-      const result = deleteNotchPair(state, deleteButton.dataset.deleteNotch);
-      if (!result.ok) {
-        showAlert(result.error.message);
-        return;
-      }
-      commit(result.state, '剪口对及其锁定对位点已删除。');
+    const delBtn = event.target.closest?.('[data-delete-notch]');
+    if (delBtn) {
+      const outcome = deleteNotch(state, delBtn.dataset.deleteNotch);
+      handleOutcome(outcome, '剪口已删除；若它是当前剪口，旧刀线已撤下。');
     }
   });
 
-  renderAll();
+  refs.cutNotchSelect.addEventListener('change', (event) => {
+    if (!event.target.value) return;
+    const outcome = selectNotch(state, event.target.value);
+    handleOutcome(outcome, '当前剪口已切换，刀线按原入剪点重算。');
+  });
 
-  // Small test/debug hook. Read-only state plus semantic actions allow DOM
-  // integration tests to exercise the same commit functions as controls.
+  refs.entryDistance.addEventListener('change', (event) => {
+    const outcome = setEntryDistance(state, event.target.value);
+    handleOutcome(outcome, '入剪点已更新，刀线已重算。');
+  });
+
+  refs.allowance.addEventListener('change', (event) => {
+    const outcome = setAllowance(state, event.target.value);
+    if (!outcome.ok) {
+      event.target.setAttribute('aria-invalid', 'true');
+      if (outcome.state) state = outcome.state;
+      renderAll();
+      refs.allowance.setAttribute('aria-invalid', 'true');
+      showAlert(outcome.error.message);
+      return;
+    }
+    event.target.removeAttribute('aria-invalid');
+    commit(outcome.state, '最小留量已更新，最大合规剪深已重算。');
+  });
+
+  // 测试/调试钩子：暴露与界面控件等价的语义动作。
   if (typeof window !== 'undefined') {
     window.__patternApp = {
       getState: () => state,
@@ -644,34 +656,97 @@ function initialize() {
         renderSvg();
       },
       renderAll,
-      clickEdgeAtMm: (side, x, y) => {
-        const edges = compiledEdges(state);
-        const distance = nearestDistance(edges[side], x, y);
-        const result = addNotchAtDistance(state, side, distance);
-        if (result.ok) {
-          state = result.state;
-          renderAll();
-        }
-        return result;
+      addNotch: (distance) => {
+        const outcome = addNotch(state, distance);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
       },
-      lockNotch: (id) => {
-        const result = lockNotchPair(state, id);
-        if (result.ok) {
-          state = result.state;
-          renderAll();
-        }
-        return result;
+      updateNotch: (id, distance) => {
+        const outcome = updateNotch(state, id, distance);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
       },
-      updateAlignment: (id, patch) => {
-        const result = updateAlignment(state, id, patch);
-        if (result.ok) {
-          state = result.state;
-          renderAll();
+      deleteNotch: (id) => {
+        const outcome = deleteNotch(state, id);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
+      },
+      selectNotch: (id) => {
+        const outcome = selectNotch(state, id);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
+      },
+      setEntryDistance: (distance) => {
+        const outcome = setEntryDistance(state, distance);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
+      },
+      setAllowance: (value) => {
+        const outcome = setAllowance(state, value);
+        if (outcome.state) state = outcome.state;
+        renderAll();
+        return outcome;
+      },
+      setStitchSide: (side) => {
+        const outcome = setStitchSide(state, side);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
+      },
+      applyPolylines: (pointsA, pointsB) => {
+        const outcome = applyPolylines(state, pointsA, pointsB);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
+      },
+      clickCutAtMm: (x, y) => {
+        const cutSide = otherSide(state.stitchSide);
+        const poly = edgePolys()[cutSide];
+        const distance = nearestDistance(poly, x, y);
+        const outcome = setEntryDistance(state, distance);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
+      },
+      clickStitchAtMm: (x, y) => {
+        const poly = edgePolys()[state.stitchSide];
+        const distance = nearestDistance(poly, x, y);
+        let nearest = null;
+        let gap = Infinity;
+        for (const notch of state.notches) {
+          const d = Math.abs(notch.distance - distance);
+          if (d < gap) {
+            gap = d;
+            nearest = notch;
+          }
         }
-        return result;
+        if (!nearest || gap > 6) return { ok: false, error: { code: 'NO_NEARBY_NOTCH', message: '附近没有剪口。' } };
+        const outcome = selectNotch(state, nearest.id);
+        if (outcome.ok) state = outcome.state;
+        renderAll();
+        return outcome;
+      },
+      loadInvalidSample: () => {
+        state = createInvalidBandState();
+        renderAll();
+        return state;
+      },
+      resetSample: () => {
+        state = evaluateAttachedSample(createSampleState());
+        renderAll();
+        return state;
       },
     };
   }
+}
+
+function evaluateAttachedSample(sample = createSampleState()) {
+  return { ...sample, cut: { ...sample.cut, result: evaluateCut(sample) } };
 }
 
 if (typeof document !== 'undefined') {

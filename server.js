@@ -57,5 +57,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`Pattern notch workbench listening at http://localhost:${port}`);
+  console.log(`Notch cut-depth workbench listening at http://localhost:${port}`);
 });

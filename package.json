@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "JavaScript + SVG pattern notch matching workbench with arc-ratio pairing and conflict rollback.",
+  "description": "JavaScript + SVG workbench computing the maximum compliant notch cut depth inside a seam-allowance band.",
   "scripts": {
     "start": "node server.js",
     "test": "node --test test/core.test.js test/web-dom.test.js"

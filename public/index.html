@@ -4,16 +4,17 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1 12 L6 4 L10 9 L15 2' fill='none' stroke='%231769aa' stroke-width='2'/%3E%3C/svg%3E" />
-    <title>纸样剪口对位工作台</title>
+    <title>定位口最大剪深工作台</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <header class="topbar">
       <div>
-        <h1>纸样剪口对位工作台</h1>
-        <p class="subtitle">两条折线均从起针端开始，单位 mm；按成对对位点划分弧段并做段内弧长比例对位。</p>
+        <h1>定位口最大剪深工作台</h1>
+        <p class="subtitle">同一坐标系内录入缝线与裁边折线（起针端 → 尾端，单位 mm）；计算刀线在缝份带内、且距缝线不小于留量的最大合规剪深。</p>
       </div>
       <div class="top-actions">
+        <button id="load-invalid-sample" type="button" class="btn btn-secondary">载入自交示例</button>
         <button id="reset-sample" type="button" class="btn btn-secondary">恢复示例</button>
       </div>
     </header>
@@ -23,79 +24,92 @@
     <main class="layout">
       <section class="card canvas-card" aria-labelledby="canvas-title">
         <div class="card-header">
-          <h2 id="canvas-title">对位图</h2>
+          <h2 id="canvas-title">缝份带与刀线图</h2>
           <div class="mode-control" role="group" aria-label="操作模式">
-            <label><input type="radio" name="mode" value="notch" checked /> 点剪口</label>
-            <label><input type="radio" name="mode" value="align" /> 拖对位点</label>
+            <label><input type="radio" name="mode" value="notch" checked /> 选剪口</label>
+            <label><input type="radio" name="mode" value="entry" /> 入剪点</label>
           </div>
         </div>
-        <p class="hint" id="canvas-hint">在 A 或 B 折线上点击，即可留下手工剪口，并按所在段比例生成对边剪口。圆形 P 点可拖动；带锁方块为锁定剪口转化的固定对位点。</p>
+        <p class="hint" id="canvas-hint">
+          “选剪口”模式下点击缝线上的 V 标记可切换当前剪口；“入剪点”模式下点击裁边即按原入剪点规则重算刀线。蓝色为缝线，橙色为裁边，浅色区域为缝份带，绿色实线为最大合规刀线与终点。
+        </p>
         <div id="svg-wrap" class="svg-wrap">
-          <svg id="pattern-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="两条纸样折线及剪口对位图"></svg>
+          <svg id="pattern-svg" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="缝份带、剪口与刀线图"></svg>
         </div>
         <div class="legend" aria-label="图例">
-          <span><i class="swatch line-a"></i>A 边</span>
-          <span><i class="swatch line-b"></i>B 边</span>
-          <span><i class="symbol manual"></i>手工剪口</span>
-          <span><i class="symbol proposed"></i>对边建议剪口</span>
-          <span><i class="symbol locked"></i>锁定剪口 / 固定对位点</span>
+          <span><i class="swatch line-a"></i>缝线</span>
+          <span><i class="swatch line-b"></i>裁边（凹折）</span>
+          <span><i class="swatch band"></i>缝份带</span>
+          <span><i class="symbol notch"></i>已有剪口</span>
+          <span><i class="symbol entry"></i>入剪点</span>
+          <span><i class="swatch knife"></i>刀线/终点</span>
+          <span><i class="swatch clear-zone"></i>留量区</span>
         </div>
       </section>
 
       <aside class="side-column">
+        <section class="card" aria-labelledby="side-title">
+          <div class="card-header"><h2 id="side-title">1. 选择缝线</h2></div>
+          <div class="side-picker" role="radiogroup" aria-label="缝线选边">
+            <label><input type="radio" name="stitch-side" value="A" checked /> A 边作缝线（B 为裁边）</label>
+            <label><input type="radio" name="stitch-side" value="B" /> B 边作缝线（A 为裁边）</label>
+          </div>
+          <p class="hint">换裁边后须重新选择入剪点；缝线身份切换会清空旧刀线。</p>
+        </section>
+
         <section class="card" aria-labelledby="input-title">
-          <div class="card-header"><h2 id="input-title">1. 录入毫米折线</h2><button id="apply-polylines" type="button" class="btn btn-primary">应用折线</button></div>
+          <div class="card-header"><h2 id="input-title">2. 录入毫米折线</h2><button id="apply-polylines" type="button" class="btn btn-primary">应用折线</button></div>
           <div class="poly-inputs">
             <label>
-              A 边点（每行 x,y）
+              A 边点（每行 x,y，起针端 → 尾端）
               <textarea id="poly-a" rows="5" spellcheck="false"></textarea>
             </label>
             <label>
-              B 边点（每行 x,y）
+              B 边点（每行 x,y，起针端 → 尾端）
               <textarea id="poly-b" rows="5" spellcheck="false"></textarea>
             </label>
           </div>
         </section>
 
-        <section class="card" aria-labelledby="align-title">
-          <div class="card-header"><h2 id="align-title">2. 成对对位点</h2></div>
-          <div class="add-form">
-            <label>A 距起针端<input id="new-align-a" type="number" step="0.1" min="0" placeholder="mm" /></label>
-            <label>B 距起针端<input id="new-align-b" type="number" step="0.1" min="0" placeholder="mm" /></label>
-            <button id="add-align" type="button" class="btn btn-primary">新增成对位点</button>
-          </div>
-          <div class="table-scroll">
-            <table id="alignment-table">
-              <thead>
-                <tr><th>位点</th><th>A / mm</th><th>B / mm</th><th>状态</th><th>操作</th></tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </section>
-
         <section class="card" aria-labelledby="notch-title">
-          <div class="card-header"><h2 id="notch-title">3. 剪口对与锁定</h2></div>
-          <div id="notch-list" class="notch-list"></div>
-        </section>
-
-        <section class="card" aria-labelledby="dimension-title">
-          <div class="card-header"><h2 id="dimension-title">尺寸表（沿起针端量取）</h2></div>
+          <div class="card-header"><h2 id="notch-title">3. 缝线上的已有剪口</h2></div>
+          <div class="add-form notch-form">
+            <label>距缝线起针端 / mm<input id="new-notch-distance" type="number" step="0.1" min="0" placeholder="如 60" /></label>
+            <button id="add-notch" type="button" class="btn btn-primary">新增剪口</button>
+          </div>
           <div class="table-scroll">
-            <table id="dimension-table">
+            <table id="notch-table">
               <thead>
-                <tr><th>剪口</th><th>边</th><th>沿线距离 / mm</th><th>状态</th></tr>
+                <tr><th>剪口</th><th>距起针端 / mm</th><th>当前</th><th>操作</th></tr>
               </thead>
               <tbody></tbody>
             </table>
           </div>
-          <p class="hint">冲突时不会写入新状态；本尺寸表和上方图形均保持改动前结果。</p>
+        </section>
+
+        <section class="card" aria-labelledby="cut-title">
+          <div class="card-header"><h2 id="cut-title">4. 定位口与最大剪深</h2></div>
+          <div class="cut-form">
+            <label>
+              当前剪口
+              <select id="cut-notch-select"></select>
+            </label>
+            <label>
+              入剪点（裁边弧长 / mm，可在图上点裁边）
+              <input id="entry-distance" type="number" step="0.1" min="0" />
+            </label>
+            <label>
+              最小留量 / mm（须大于 0）
+              <input id="allowance" type="number" step="0.1" min="0.1" value="3" />
+            </label>
+          </div>
+          <div id="cut-result" class="cut-result" aria-live="polite"></div>
         </section>
       </aside>
     </main>
 
     <footer class="footer">
-      <span>纯 SVG + JavaScript；计算均在浏览器本地完成。</span>
+      <span>纯 SVG + JavaScript；剪深取 0.1 mm 正整数倍，全部计算在浏览器本地完成。</span>
     </footer>
 
     <script type="module" src="./app.js"></script>

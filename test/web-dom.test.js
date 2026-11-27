@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { getAllNotchDistances, pointAtDistance, compiledEdges } from '../public/core.js';
+import { pointAtDistance, compilePolyline, otherSide } from '../public/core.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const htmlPath = path.join(__dirname, '..', 'public', 'index.html');
@@ -51,104 +51,163 @@ test.after(() => {
   dom?.window.close();
 });
 
-function clickEdgeAtDistance(side, distance) {
+test('初始化即渲染缝份带、凹折裁边与示例刀线', () => {
   const state = app.getState();
-  const edges = compiledEdges(state);
-  const p = pointAtDistance(edges[side], distance);
-  const path = document.querySelector(`path.edge-hit[data-side="${side}"]`);
+  assert.equal(state.stitchSide, 'A');
+  assert.equal(state.notches.length, 2);
+
+  const band = document.querySelector('path.band-polygon');
+  assert.ok(band, '应画出缝份带多边形');
+  assert.ok(band.getAttribute('d').includes('Z'));
+
+  const knife = document.querySelector('[data-knife-line]');
+  assert.ok(knife, '合规时应画出刀线');
+  const endpoint = document.querySelector('[data-knife-endpoint]');
+  assert.ok(endpoint, '应画出刀线终点');
+  const depthLabel = document.querySelector('[data-depth-label]');
+  assert.match(depthLabel.textContent, /剪深 \d+\.\d mm/);
+
+  const resultBox = document.querySelector('#cut-result');
+  assert.match(resultBox.textContent, /最大可剪深度/);
+  assert.match(resultBox.textContent, /限制因素/);
+});
+
+test('真实 SVG 点击裁边选取入剪点并重算刀线', () => {
+  const state = app.getState();
+  const cutSide = otherSide(state.stitchSide);
+  const cutPoly = compilePolyline(state.polylines[cutSide]);
+  const target = pointAtDistance(cutPoly, 30);
+
+  app.setMode('entry');
+  const path = document.querySelector(`path.edge-hit[data-role="cut"]`);
   const event = new window.MouseEvent('click', {
     bubbles: true,
     cancelable: true,
-    clientX: p.x,
-    clientY: p.y,
+    clientX: target.x,
+    clientY: target.y,
   });
   path.dispatchEvent(event);
-  return p;
-}
 
-function setAlignmentValue(id, side, value) {
-  const input = document.querySelector(`input[data-alignment-id="${id}"][data-side="${side}"]`);
-  input.value = String(value);
+  const next = app.getState();
+  assert.ok(Math.abs(next.cut.entryDistance - 30) < 1e-6, `入剪弧长应为 30，实际 ${next.cut.entryDistance}`);
+  assert.equal(next.cut.result.ok, true, next.cut.result.message);
+  assert.ok(document.querySelector('[data-entry-marker]'), '应画出入剪点标记');
+  app.setMode('notch');
+});
+
+test('改对位（移动剪口）后用原入剪点重算，剪深变化', () => {
+  app.resetSample();
+  const before = app.getState().cut.result;
+  assert.equal(before.ok, true);
+  const entryBefore = app.getState().cut.entryDistance;
+
+  const outcome = app.updateNotch('V1', 40);
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.result.ok, true, outcome.result.message);
+  assert.ok(Math.abs(app.getState().cut.entryDistance - entryBefore) < 1e-9, '入剪点必须保持不变');
+  assert.notEqual(outcome.result.depth, before.depth, '剪深应随剪口位置变化');
+
+  // 表格输入框同步为新弧长。
+  const input = document.querySelector('input[data-notch-id="V1"]');
+  assert.ok(input);
+  assert.ok(Math.abs(Number(input.value) - 40) < 0.01);
+});
+
+test('切换当前剪口触发重算', () => {
+  app.resetSample();
+  const outcome = app.selectNotch('V2');
+  assert.equal(outcome.ok, true);
+  const state = app.getState();
+  assert.equal(state.cut.notchId, 'V2');
+  const select = document.querySelector('#cut-notch-select');
+  assert.equal(select.value, 'V2');
+});
+
+test('留量非法时撤下刀线、标红输入并给出原因', () => {
+  app.resetSample();
+  const input = document.querySelector('#allowance');
+  input.value = '0';
   input.dispatchEvent(new window.Event('change', { bubbles: true }));
-  return input;
-}
 
-test('web workflow: click, lock, then adjust alignment and preserve/roll back table', () => {
-  // 1. A real SVG click creates N1 and its proportional B mate.
-  clickEdgeAtDistance('A', 20);
-  let state = app.getState();
-  assert.equal(state.notches.length, 1);
-  const n1 = state.notches[0];
-  assert.equal(n1.manualSide, 'A');
-  assert.equal(n1.status, 'proposed');
-
-  const dimensionTable = document.querySelector('#dimension-table tbody');
-  assert.match(dimensionTable.textContent, /N1-A/);
-  assert.match(dimensionTable.textContent, /N1-B/);
-
-  // 2. Click the actual lock button in the rendered notch card.
-  const lockButton = document.querySelector(`button[data-lock-notch="${n1.id}"]`);
-  assert.ok(lockButton);
-  lockButton.click();
-
-  state = app.getState();
-  const lockedNotch = state.notches.find((n) => n.id === n1.id);
-  assert.equal(lockedNotch.status, 'locked');
-  const lockedAlignment = state.alignments.find((p) => p.notchId === n1.id);
-  assert.ok(lockedAlignment, 'locking should create an alignment point');
-  assert.equal(lockedAlignment.locked, true);
-
-  const lockedInput = document.querySelector(
-    `input[data-alignment-id="${lockedAlignment.id}"][data-side="a"]`,
-  );
-  assert.ok(lockedInput.disabled, 'locked A distance input should be disabled');
-  assert.equal(app.updateAlignment(lockedAlignment.id, { a: 99 }).ok, false);
-  assert.equal(app.updateAlignment(lockedAlignment.id, { a: 99 }).error.code, 'ALIGNMENT_LOCKED');
-
-  // 3. Create a second manual notch after locking.
-  clickEdgeAtDistance('A', 35);
-  state = app.getState();
-  assert.equal(state.notches.length, 2);
-  const n2 = state.notches.find((n) => n.id !== n1.id);
-  assert.equal(n2.status, 'proposed');
-  const beforeAdjustRows = dimensionTable.textContent;
-  const n2BBefore = getAllNotchDistances(state).find((x) => x.notch.id === n2.id).distances.b;
-
-  // 4. Adjust unlocked P1 through its table input after the lock.
-  setAlignmentValue('P1', 'a', 60);
-  state = app.getState();
-  assert.equal(state.alignments.find((p) => p.id === 'P1').a, 60);
-  const afterAdjust = getAllNotchDistances(state);
-  const n2After = afterAdjust.find((x) => x.notch.id === n2.id).distances;
-  const n1After = afterAdjust.find((x) => x.notch.id === n1.id).distances;
-
-  assert.equal(n2After.a, 35, 'manually clicked A coordinate stays at original arc distance');
-  assert.notEqual(n2After.b, n2BBefore, 'proposed B mate is recalculated');
-  assert.ok(Math.abs(n2After.b - n2BBefore) > 0.01);
-  assert.ok(Math.abs(n1After.a - lockedNotch.a) < 1e-6);
-  assert.ok(Math.abs(n1After.b - lockedNotch.b) < 1e-6);
-  assert.match(dimensionTable.textContent, /35\.00/);
-
-  // 5. Invalid crossing edit: alert explains conflict and table/graph data stay old.
-  const validTableBeforeConflict = dimensionTable.textContent;
-  const invalidInput = setAlignmentValue('P2', 'a', 50);
+  assert.equal(input.getAttribute('aria-invalid'), 'true');
+  assert.equal(document.querySelector('[data-knife-line]'), null, '非法留量时不应有刀线');
+  const resultBox = document.querySelector('#cut-result');
+  assert.match(resultBox.textContent, /刀线已撤下/);
+  assert.match(resultBox.textContent, /大于 0/);
   const alertBox = document.querySelector('#alert');
   assert.equal(alertBox.hidden, false);
-  assert.match(alertBox.textContent, /交叉|次序/);
-  assert.equal(invalidInput.getAttribute('aria-invalid'), 'true');
+  assert.match(alertBox.textContent, /大于 0/);
 
-  state = app.getState();
-  assert.ok(Math.abs(state.alignments.find((p) => p.id === 'P2').a - 136.5) < 1e-6);
-  assert.equal(dimensionTable.textContent, validTableBeforeConflict, 'dimension table must not change after conflict');
+  // 恢复合法值后刀线重新出现。
+  input.removeAttribute('aria-invalid');
+  const restored = app.setAllowance(3);
+  assert.equal(restored.result.ok, true);
+  assert.ok(document.querySelector('[data-knife-line]'));
+});
 
-  // 6. A new click less than 3 mm from locked N1 is rejected and table stays.
-  clickEdgeAtDistance('A', 21);
-  state = app.getState();
-  assert.equal(state.notches.length, 2, 'conflicting notch must not be committed');
-  assert.match(document.querySelector('#alert').textContent, /不足 3 mm/);
-  assert.equal(dimensionTable.textContent, validTableBeforeConflict);
+test('自交缝份带示例：撤线并在结果面板说明 BAND_INVALID 原因', () => {
+  app.loadInvalidSample();
+  const state = app.getState();
+  assert.equal(state.cut.result.ok, false);
+  assert.equal(state.cut.result.code, 'BAND_INVALID');
+  assert.equal(document.querySelector('[data-knife-line]'), null);
+  assert.equal(document.querySelector('path.band-polygon').classList.contains('invalid'), true);
+  const reason = document.querySelector('.cut-result-reason');
+  assert.ok(reason);
+  assert.equal(reason.dataset.failureReason, 'BAND_INVALID');
+  assert.match(reason.textContent, /自交/);
+});
 
-  // SVG still contains exactly two committed notch groups/pairs.
-  assert.equal(document.querySelectorAll('g.notch-mark[data-notch-side="A"]').length, 2);
-  assert.equal(document.querySelectorAll('[data-alignment-id]').length >= 4, true);
+test('删除当前剪口后报剪口失效并撤线', () => {
+  app.resetSample();
+  const outcome = app.deleteNotch('V1');
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.result.ok, false);
+  assert.equal(outcome.result.code, 'NOTCH_MISSING');
+  assert.equal(document.querySelector('[data-knife-line]'), null);
+  assert.match(document.querySelector('#cut-result').textContent, /剪口已失效/);
+});
+
+test('换缝线（换裁边）后要求重选入剪点，切回时恢复原入剪点', () => {
+  app.resetSample();
+  const originalEntry = app.getState().cut.entryDistance;
+
+  const toB = app.setStitchSide('B');
+  assert.equal(toB.state.cut.entryDistance, null);
+  assert.equal(toB.result.code, 'ENTRY_MISSING');
+  assert.equal(document.querySelector('[data-knife-line]'), null);
+
+  const backToA = app.setStitchSide('A');
+  assert.ok(Math.abs(backToA.state.cut.entryDistance - originalEntry) < 1e-9);
+  assert.equal(backToA.result.ok, true);
+  assert.ok(document.querySelector('[data-knife-line]'));
+});
+
+test('新增剪口获得不冲突的新 ID，并可选用参与计算', () => {
+  app.resetSample();
+  const outcome = app.addNotch(33);
+  assert.equal(outcome.ok, true);
+  const ids = app.getState().notches.map((n) => n.id);
+  assert.equal(new Set(ids).size, ids.length, '剪口 ID 不得重复');
+  const newId = ids.at(-1);
+  assert.notEqual(newId, 'V1');
+  assert.notEqual(newId, 'V2');
+  const selected = app.selectNotch(newId);
+  assert.equal(selected.result.ok, true, selected.result.message);
+});
+
+test('应用新折线文本后按原入剪弧长重算', () => {
+  app.resetSample();
+  const state = app.getState();
+  const polyA = document.querySelector('#poly-a');
+  const polyB = document.querySelector('#poly-b');
+  polyA.value = state.polylines.A.map((p) => `${p.x}, ${p.y}`).join('\n');
+  // 把裁边整体下移 4 mm，凹折形状保留。
+  polyB.value = state.polylines.B.map((p) => `${p.x}, ${p.y + 4}`).join('\n');
+  document.querySelector('#apply-polylines').click();
+
+  const next = app.getState();
+  assert.equal(next.cut.result.ok, true, next.cut.result.message);
+  assert.ok(Math.abs(next.cut.entryDistance - state.cut.entryDistance) < 1e-9, '入剪弧长保持');
+  assert.ok(document.querySelector('[data-knife-line]'));
 });
